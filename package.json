@@ -25,7 +25,7 @@
     "http-proxy": "^1.18.1",
     "jsonwebtoken": "^9.0.2",
     "jwks-rsa": "^3.1.0",
-    "mongodb": "^6.5.0",
+    "mongodb": "^7.9.0",
     "openid-client": "^5.6.5",
     "swagger-ui-express": "^5.0.1",
     "winston": "^3.12.0",
