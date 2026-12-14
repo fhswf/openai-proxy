@@ -30,6 +30,13 @@ const MAX_CREDENTIAL_NAME_LENGTH = 80;
 const MAX_ID_LENGTH = 128;
 const MAX_GROUP_MEMBERS = 100;
 const CHAT_SHARE_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+// 64 KiB of base64url text (without padding) decode to exactly 48 KiB.
+const MAX_GPT_SHARE_CIPHERTEXT_BYTES = 48 * 1024;
+// AES-GCM always appends a 16-byte tag, so real ciphertext is longer.
+const MIN_GPT_SHARE_CIPHERTEXT_BYTES = 17;
+const GPT_SHARE_EXPIRY_DAYS = new Set([1, 7, 30]);
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 
 /**
  * Error type carrying the HTTP status and machine-readable code from the
@@ -200,6 +207,10 @@ export interface ZkRouterOptions {
     identityIssuer?: string;
     /** Rate limit for write endpoints, per authenticated user. */
     writeRateLimit?: { windowMs: number; max: number };
+    /** Rate limit for creating custom GPT share links, per user. Default: 30 per hour. */
+    gptShareCreateRateLimit?: { windowMs: number; max: number };
+    /** Rate limit for redeeming custom GPT share links, per user. Default: 120 per hour. */
+    gptShareRedeemRateLimit?: { windowMs: number; max: number };
     groupChatEventBus?: GroupChatEventBus;
 }
 
@@ -241,6 +252,24 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
     const shareRedeemLimiter = rateLimit({
         windowMs: 60 * 1000,
         max: 60,
+        standardHeaders: 'draft-8',
+        handler: (_req, res) => sendError(res, 429, 'rate_limited', 'Too many requests'),
+    });
+
+    // Creating is capped to protect storage; redeeming per user (not per IP,
+    // which many users share behind a campus NAT) to slow down token guessing.
+    const gptShareCreateLimiter = rateLimit({
+        windowMs: options.gptShareCreateRateLimit?.windowMs ?? HOUR_MS,
+        max: options.gptShareCreateRateLimit?.max ?? 30,
+        keyGenerator: (req) => req['user']?.sub || req.ip,
+        standardHeaders: 'draft-8',
+        handler: (_req, res) => sendError(res, 429, 'rate_limited', 'Too many requests'),
+    });
+
+    const gptShareRedeemLimiter = rateLimit({
+        windowMs: options.gptShareRedeemRateLimit?.windowMs ?? HOUR_MS,
+        max: options.gptShareRedeemRateLimit?.max ?? 120,
+        keyGenerator: (req) => req['user']?.sub || req.ip,
         standardHeaders: 'draft-8',
         handler: (_req, res) => sendError(res, 429, 'rate_limited', 'Too many requests'),
     });
@@ -300,7 +329,11 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
     };
 
     const requireShareTokenHash = (value: unknown): string => {
-        const token = requireBase64(value, 'token', { min: 32, max: 32 });
+        // A token of the wrong length is malformed, not oversized: 400, not 413.
+        const token = requireBase64(value, 'token');
+        if (byteLength(token) !== 32) {
+            throw new ZkError(400, 'invalid_payload', 'token must be 32 bytes');
+        }
         return sha256(Buffer.from(token, 'base64url')).toString('hex');
     };
 
@@ -1097,6 +1130,63 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
             .set('Cache-Control', 'no-store')
             .set('Content-Length', String(attachment.size));
         await pipeline(attachment.stream, res);
+    }));
+
+    // A custom GPT share link stores the ciphertext itself, because a GPT is
+    // small and belongs to no chat. Like chat links, only the token hash is
+    // stored and the key stays in the URL fragment. No vault is needed.
+    router.post('/gpt-shares', gptShareCreateLimiter, route(async (req, res) => {
+        const userId = getUserId(req);
+        const body = req.body ?? {};
+        const ciphertext = requireBase64(body.ciphertext, 'ciphertext', {
+            min: MIN_GPT_SHARE_CIPHERTEXT_BYTES,
+            max: MAX_GPT_SHARE_CIPHERTEXT_BYTES,
+        });
+        // A wrong IV length is malformed input, not an oversized one: 400, not 413.
+        const iv = requireBase64(body.iv, 'iv');
+        if (byteLength(iv) !== 12) {
+            throw new ZkError(400, 'invalid_payload', 'iv must be 12 bytes');
+        }
+        const expiresInDays = body.expiresInDays;
+        if (typeof expiresInDays !== 'number' || !GPT_SHARE_EXPIRY_DAYS.has(expiresInDays)) {
+            throw new ZkError(400, 'invalid_payload', 'expiresInDays must be 1, 7 or 30');
+        }
+
+        const token = toBase64Url(randomBytes(32));
+        const tokenHash = sha256(Buffer.from(token, 'base64url')).toString('hex');
+        const createdAt = now();
+        const expiresAt = new Date(createdAt.getTime() + expiresInDays * DAY_MS);
+        await store.saveGptShare({ tokenHash, ownerId: userId, ciphertext, iv, createdAt, expiresAt });
+        res.status(201).json({ token, expiresAt: expiresAt.toISOString() });
+    }));
+
+    // Revoking deletes the entry. It also works for an expired link that the
+    // TTL index has not removed yet, which is just an early cleanup.
+    router.post('/gpt-shares/revoke', writeLimiter, route(async (req, res) => {
+        const userId = getUserId(req);
+        const tokenHash = requireShareTokenHash((req.body ?? {}).token);
+        const share = await store.getGptShare(tokenHash);
+        if (!share) throw new ZkError(404, 'not_found', 'GPT share link not found');
+        if (share.ownerId !== userId) {
+            throw new ZkError(403, 'forbidden', 'Only the creator can revoke a GPT share link');
+        }
+        await store.deleteGptShare(tokenHash);
+        res.status(204).end();
+    }));
+
+    // Unknown, revoked and expired links get the same 404, so callers cannot tell them apart.
+    router.post('/public-shares/redeem-gpt', gptShareRedeemLimiter, route(async (req, res) => {
+        getUserId(req); // GPT links require sign-in, unlike public chat links
+        const tokenHash = requireShareTokenHash((req.body ?? {}).token);
+        const share = await store.getGptShare(tokenHash);
+        if (!share || share.expiresAt.getTime() <= Date.now()) {
+            throw new ZkError(404, 'not_found', 'GPT share link not found or expired');
+        }
+        res.set('Cache-Control', 'no-store').json({
+            ciphertext: share.ciphertext,
+            iv: share.iv,
+            expiresAt: share.expiresAt.toISOString(),
+        });
     }));
 
     router.get('/chats', route(async (req, res) => {

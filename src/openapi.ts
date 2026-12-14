@@ -247,6 +247,15 @@ export const createOpenApiDocument = (apiPrefix: string) => ({
                 security: [],
             },
         }),
+        '/zk/gpt-shares': zkPath({
+            post: zkOperation('createGptShare', 'Create a revocable custom GPT share link', '201', 'Share link created; returns token and expiresAt.', 'CreateGptShareRequest'),
+        }),
+        '/zk/gpt-shares/revoke': zkPath({
+            post: zkOperation('revokeGptShare', 'Revoke a custom GPT share link (creator only)', '204', 'Share link revoked.', 'RevokeShareLinkRequest'),
+        }),
+        '/zk/public-shares/redeem-gpt': zkPath({
+            post: zkOperation('redeemGptShare', 'Redeem a custom GPT share link', '200', 'Encrypted custom GPT returned with ciphertext, iv and expiresAt.', 'RedeemShareRequest'),
+        }),
         '/zk/public-shares/redeem-attachment': zkPath({
             post: {
                 ...zkOperation('redeemShareAttachment', 'Redeem an attachment from a public chat share link', '200', 'Encrypted attachment returned.'),
@@ -446,6 +455,15 @@ export const createOpenApiDocument = (apiPrefix: string) => ({
             },
             RedeemShareRequest: {
                 type: 'object', required: ['token'], properties: { token: { type: 'string' } },
+            },
+            CreateGptShareRequest: {
+                type: 'object',
+                required: ['ciphertext', 'iv', 'expiresInDays'],
+                properties: {
+                    ciphertext: { type: 'string', description: 'AES-GCM ciphertext with tag, base64url, at most 48 KiB decoded.' },
+                    iv: { type: 'string', description: '12-byte IV, base64url.' },
+                    expiresInDays: { type: 'integer', enum: [1, 7, 30] },
+                },
             },
             RedeemAttachmentRequest: {
                 type: 'object',

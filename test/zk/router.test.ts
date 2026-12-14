@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import express from 'express';
 import { createZkRouter } from '../../src/zk/router.ts';
+import type { ZkRouterOptions } from '../../src/zk/router.ts';
 import { MemoryZkStore } from '../../src/zk/memoryStore.ts';
+import { sha256 } from '../../src/zk/base64.ts';
 import { createAssertion, createCredential, fakeCiphertext } from './helpers.ts';
 
 const RP_ID = 'vault.example.org';
@@ -19,7 +22,18 @@ interface TestServer {
     close: () => Promise<void>;
 }
 
-function startServer(asUser: (req: express.Request) => string | null): Promise<TestServer> {
+// Shared with the server so tests can set up states the API cannot create,
+// such as an expired share link.
+const store = new MemoryZkStore();
+
+// High enough that no test hits a limit by accident; the rate-limit tests
+// start their own server with small limits.
+const RELAXED_RATE_LIMIT = { windowMs: 60_000, max: 10_000 };
+
+function startServer(
+    asUser: (req: express.Request) => string | null,
+    routerOptions: Partial<ZkRouterOptions> = {},
+): Promise<TestServer> {
     const app = express();
     app.use(express.json({ limit: '10mb' }));
     app.use((req, _res, next) => {
@@ -30,9 +44,12 @@ function startServer(asUser: (req: express.Request) => string | null): Promise<T
         next();
     });
     app.use('/api/zk', createZkRouter({
-        store: new MemoryZkStore(),
+        store,
         webauthn: { rpId: RP_ID, origins: [ORIGIN, SECOND_ORIGIN] },
-        writeRateLimit: { windowMs: 60_000, max: 10_000 },
+        writeRateLimit: RELAXED_RATE_LIMIT,
+        gptShareCreateRateLimit: RELAXED_RATE_LIMIT,
+        gptShareRedeemRateLimit: RELAXED_RATE_LIMIT,
+        ...routerOptions,
     }));
     app.use((err, _req, res, _next) => {
         res.status(500).json({ error: { code: 'internal', message: String(err) } });
@@ -65,7 +82,7 @@ after(async () => {
 async function call(
     method: string,
     path: string,
-    options: { user?: string; body?: unknown } = {},
+    options: { user?: string; body?: unknown; server?: TestServer } = {},
 ): Promise<{ status: number; body: any }> {
     const headers: Record<string, string> = {};
     if (options.user) {
@@ -75,7 +92,7 @@ async function call(
         headers['content-type'] = 'application/json';
     }
 
-    const response = await fetch(`${server.url}${path}`, {
+    const response = await fetch(`${(options.server ?? server).url}${path}`, {
         method,
         headers,
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -424,5 +441,291 @@ describe('zk router', () => {
         const get = await call('GET', '/api/zk/chats/chat-rotate', { user: 'rotator' });
         assert.equal(get.status, 200);
         assert.ok(credential.publicKey);
+    });
+});
+
+describe('gpt share links', () => {
+    const gptShareBody = (overrides = {}) => ({
+        ciphertext: fakeCiphertext(256),
+        iv: fakeCiphertext(12),
+        expiresInDays: 7,
+        ...overrides,
+    });
+
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    const createGptShare = async (user: string) => {
+        const response = await call('POST', '/api/zk/gpt-shares', { user, body: gptShareBody() });
+        assert.equal(response.status, 201);
+        return response.body.token as string;
+    };
+
+    const revokeGptShare = (user: string | undefined, token: unknown) =>
+        call('POST', '/api/zk/gpt-shares/revoke', { user, body: { token } });
+
+    const redeemGptShare = (user: string | undefined, token: unknown) =>
+        call('POST', '/api/zk/public-shares/redeem-gpt', { user, body: { token } });
+
+    /** Writes a link that expired a second ago straight into the store. */
+    const saveExpiredGptShare = async (ownerId: string) => {
+        // A random token, so no other test can use the same one by accident.
+        const token = randomBytes(32).toString('base64url');
+        const createdAt = new Date(Date.now() - 2 * DAY_MS);
+        await store.saveGptShare({
+            tokenHash: sha256(Buffer.from(token, 'base64url')).toString('hex'),
+            ownerId,
+            ciphertext: fakeCiphertext(256),
+            iv: fakeCiphertext(12),
+            createdAt,
+            expiresAt: new Date(Date.now() - 1000),
+        });
+        return token;
+    };
+
+    it('creates a link for a signed-in user without a vault', async () => {
+        const before = Date.now();
+        const response = await call('POST', '/api/zk/gpt-shares', {
+            user: 'gpt-sharer',
+            body: gptShareBody(),
+        });
+        const after = Date.now();
+
+        assert.equal(response.status, 201);
+        assert.equal(Buffer.from(response.body.token, 'base64url').length, 32);
+
+        const expiresAt = Date.parse(response.body.expiresAt);
+        assert.ok(expiresAt >= before + 7 * DAY_MS, 'expiresAt is too early');
+        assert.ok(expiresAt <= after + 7 * DAY_MS, 'expiresAt is too late');
+    });
+
+    it('accepts every offered expiry', async () => {
+        for (const expiresInDays of [1, 7, 30]) {
+            const response = await call('POST', '/api/zk/gpt-shares', {
+                user: 'gpt-sharer',
+                body: gptShareBody({ expiresInDays }),
+            });
+            assert.equal(response.status, 201, `expiresInDays ${expiresInDays}`);
+        }
+    });
+
+    it('rejects an expiry that is not offered', async () => {
+        // undefined is dropped by JSON.stringify, so the field is missing.
+        for (const expiresInDays of [2, '7', undefined]) {
+            const response = await call('POST', '/api/zk/gpt-shares', {
+                user: 'gpt-sharer',
+                body: gptShareBody({ expiresInDays }),
+            });
+            assert.equal(response.status, 400, `expiresInDays ${expiresInDays}`);
+            assert.equal(response.body.error.code, 'invalid_payload');
+        }
+    });
+
+    it('rejects a missing ciphertext and an IV that is not 12 bytes', async () => {
+        const invalidBodies = {
+            'missing ciphertext': gptShareBody({ ciphertext: undefined }),
+            '11-byte IV': gptShareBody({ iv: fakeCiphertext(11) }),
+            '13-byte IV': gptShareBody({ iv: fakeCiphertext(13) }),
+            'IV not base64url': gptShareBody({ iv: 'not base64!' }),
+        };
+
+        for (const [label, body] of Object.entries(invalidBodies)) {
+            const response = await call('POST', '/api/zk/gpt-shares', { user: 'gpt-sharer', body });
+            assert.equal(response.status, 400, label);
+            assert.equal(response.body.error.code, 'invalid_payload', label);
+        }
+    });
+
+    it('accepts 48 KiB of ciphertext and rejects one byte more', async () => {
+        const atLimit = await call('POST', '/api/zk/gpt-shares', {
+            user: 'gpt-sharer',
+            body: gptShareBody({ ciphertext: fakeCiphertext(48 * 1024) }),
+        });
+        assert.equal(atLimit.status, 201);
+
+        const overLimit = await call('POST', '/api/zk/gpt-shares', {
+            user: 'gpt-sharer',
+            body: gptShareBody({ ciphertext: fakeCiphertext(48 * 1024 + 1) }),
+        });
+        assert.equal(overLimit.status, 413);
+        assert.equal(overLimit.body.error.code, 'payload_too_large');
+    });
+
+    it('requires a signed-in user', async () => {
+        const response = await call('POST', '/api/zk/gpt-shares', { body: gptShareBody() });
+        assert.equal(response.status, 401);
+        assert.equal(response.body.error.code, 'unauthenticated');
+    });
+
+    describe('revoke', () => {
+        it('lets the owner revoke a link exactly once', async () => {
+            const token = await createGptShare('gpt-owner');
+
+            const revoked = await revokeGptShare('gpt-owner', token);
+            assert.equal(revoked.status, 204);
+
+            // The entry is gone, so a second revoke finds nothing.
+            const again = await revokeGptShare('gpt-owner', token);
+            assert.equal(again.status, 404);
+            assert.equal(again.body.error.code, 'not_found');
+        });
+
+        it('forbids other users and leaves the link intact', async () => {
+            const token = await createGptShare('gpt-owner');
+
+            const stranger = await revokeGptShare('gpt-stranger', token);
+            assert.equal(stranger.status, 403);
+            assert.equal(stranger.body.error.code, 'forbidden');
+
+            const owner = await revokeGptShare('gpt-owner', token);
+            assert.equal(owner.status, 204);
+        });
+
+        it('returns 404 for a well-formed but unknown token', async () => {
+            const response = await revokeGptShare('gpt-owner', fakeCiphertext(32));
+            assert.equal(response.status, 404);
+            assert.equal(response.body.error.code, 'not_found');
+        });
+
+        it('rejects a malformed token', async () => {
+            const malformedTokens = {
+                'not base64url': 'not a token!',
+                '16 bytes': fakeCiphertext(16),
+                '33 bytes': fakeCiphertext(33),
+                missing: undefined,
+            };
+
+            for (const [label, token] of Object.entries(malformedTokens)) {
+                const response = await revokeGptShare('gpt-owner', token);
+                assert.equal(response.status, 400, label);
+                assert.equal(response.body.error.code, 'invalid_payload', label);
+            }
+        });
+
+        it('requires a signed-in user', async () => {
+            const token = await createGptShare('gpt-owner');
+            const response = await revokeGptShare(undefined, token);
+            assert.equal(response.status, 401);
+            assert.equal(response.body.error.code, 'unauthenticated');
+        });
+
+        it('lets the owner revoke an expired link', async () => {
+            const token = await saveExpiredGptShare('gpt-owner');
+            const response = await revokeGptShare('gpt-owner', token);
+            assert.equal(response.status, 204);
+        });
+    });
+
+    describe('redeem', () => {
+        it('returns the uploaded ciphertext to another signed-in user', async () => {
+            const body = gptShareBody({
+                ciphertext: randomBytes(300).toString('base64url'),
+                iv: randomBytes(12).toString('base64url'),
+            });
+            const created = await call('POST', '/api/zk/gpt-shares', { user: 'gpt-owner', body });
+            assert.equal(created.status, 201);
+
+            const redeemed = await redeemGptShare('gpt-recipient', created.body.token);
+            assert.equal(redeemed.status, 200);
+            assert.deepEqual(redeemed.body, {
+                ciphertext: body.ciphertext,
+                iv: body.iv,
+                expiresAt: created.body.expiresAt,
+            });
+        });
+
+        it('can be redeemed more than once', async () => {
+            const token = await createGptShare('gpt-owner');
+            for (const user of ['gpt-recipient', 'gpt-recipient', 'gpt-second-recipient']) {
+                const response = await redeemGptShare(user, token);
+                assert.equal(response.status, 200, user);
+            }
+        });
+
+        it('returns 404 for revoked, expired and unknown links alike', async () => {
+            const revokedToken = await createGptShare('gpt-owner');
+            assert.equal((await revokeGptShare('gpt-owner', revokedToken)).status, 204);
+
+            const tokens = {
+                revoked: revokedToken,
+                expired: await saveExpiredGptShare('gpt-owner'),
+                unknown: randomBytes(32).toString('base64url'),
+            };
+
+            // Same status, code and message, so a caller cannot tell the cases apart.
+            const responses = [];
+            for (const [label, token] of Object.entries(tokens)) {
+                const response = await redeemGptShare('gpt-recipient', token);
+                assert.equal(response.status, 404, label);
+                responses.push(response.body);
+            }
+            assert.deepEqual(responses[1], responses[0]);
+            assert.deepEqual(responses[2], responses[0]);
+            assert.equal(responses[0].error.code, 'not_found');
+        });
+
+        it('rejects a malformed token', async () => {
+            for (const token of ['not a token!', fakeCiphertext(16), undefined]) {
+                const response = await redeemGptShare('gpt-recipient', token);
+                assert.equal(response.status, 400, String(token));
+                assert.equal(response.body.error.code, 'invalid_payload');
+            }
+        });
+
+        it('requires a signed-in user', async () => {
+            const token = await createGptShare('gpt-owner');
+            const response = await redeemGptShare(undefined, token);
+            assert.equal(response.status, 401);
+            assert.equal(response.body.error.code, 'unauthenticated');
+        });
+    });
+
+    describe('rate limits', () => {
+        // A server of its own, so the small limits do not affect other tests.
+        let limited: TestServer;
+
+        before(async () => {
+            const smallLimit = { windowMs: 60_000, max: 2 };
+            limited = await startServer(
+                (req) => (req.headers['x-test-user'] as string) || null,
+                { gptShareCreateRateLimit: smallLimit, gptShareRedeemRateLimit: smallLimit },
+            );
+        });
+
+        after(async () => {
+            await limited.close();
+        });
+
+        const createOn = (user: string) =>
+            call('POST', '/api/zk/gpt-shares', { user, body: gptShareBody(), server: limited });
+
+        const redeemOn = (user: string, token: string) =>
+            call('POST', '/api/zk/public-shares/redeem-gpt', { user, body: { token }, server: limited });
+
+        it('limits creating links per user', async () => {
+            assert.equal((await createOn('limit-creator')).status, 201);
+            assert.equal((await createOn('limit-creator')).status, 201);
+
+            const third = await createOn('limit-creator');
+            assert.equal(third.status, 429);
+            assert.equal(third.body.error.code, 'rate_limited');
+
+            // Another user has a budget of their own.
+            assert.equal((await createOn('limit-other-creator')).status, 201);
+        });
+
+        it('limits redeeming links per user', async () => {
+            const created = await createOn('limit-owner');
+            assert.equal(created.status, 201);
+            const token = created.body.token;
+
+            assert.equal((await redeemOn('limit-redeemer', token)).status, 200);
+            assert.equal((await redeemOn('limit-redeemer', token)).status, 200);
+
+            const third = await redeemOn('limit-redeemer', token);
+            assert.equal(third.status, 429);
+            assert.equal(third.body.error.code, 'rate_limited');
+
+            assert.equal((await redeemOn('limit-other-redeemer', token)).status, 200);
+        });
     });
 });

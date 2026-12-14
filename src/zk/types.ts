@@ -78,6 +78,15 @@ export interface ChatEnvelopeRecord {
     epoch?: number;
 }
 
+export interface GptShareRecord {
+    tokenHash: string;
+    ownerId: string;
+    ciphertext: string;
+    iv: string;
+    createdAt: Date;
+    expiresAt: Date;
+}
+
 export interface GroupCatalogEnvelope {
     envelope_algorithm: EnvelopeAlgorithm;
     ephemeral_public_key: string | null;
@@ -214,6 +223,10 @@ export interface ZkStore {
     getChatShareLink(tokenHash: string): Promise<ChatShareLinkRecord | null>;
     deleteChatShareLink(tokenHash: string): Promise<void>;
     deleteChatShareLinksForChat(chatId: string): Promise<void>;
+
+    saveGptShare(record: GptShareRecord): Promise<void>;
+    getGptShare(tokenHash: string): Promise<GptShareRecord | null>;
+    deleteGptShare(tokenHash: string): Promise<void>;
 
     putAttachment(chatId: string, attachmentId: string, source: Readable): Promise<void>;
     getAttachment(chatId: string, attachmentId: string): Promise<ZkAttachmentDownload | null>;

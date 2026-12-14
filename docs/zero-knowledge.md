@@ -64,6 +64,9 @@ are streamed through GridFS.
 | POST | `/api/zk/chats/{id}/share-link/revoke` | Revoke a capability link using its token (owner only) |
 | POST | `/api/zk/public-shares/redeem` | Return linked chat ciphertext for a valid token; no account required |
 | POST | `/api/zk/public-shares/redeem-attachment` | Return linked attachment ciphertext for a valid token |
+| POST | `/api/zk/gpt-shares` | Store an encrypted custom GPT and create a revocable link valid for 1, 7 or 30 days; no vault required |
+| POST | `/api/zk/gpt-shares/revoke` | Revoke a custom GPT link using its token (creator only) |
+| POST | `/api/zk/public-shares/redeem-gpt` | Return the encrypted custom GPT for a valid token; sign-in required |
 | POST | `/api/zk/chats/{id}/revoke` | Remove a recipient's envelope (owner only) |
 | DELETE | `/api/zk/chats/{id}` | Delete a chat (owner only) |
 | HEAD | `/api/zk/chats/{id}/attachments/{attachmentId}` | Check whether an encrypted attachment exists |
@@ -150,6 +153,31 @@ keeps both the token and AES chat key in its fragment, so neither is sent with
 the page request. The client sends the token in the redemption request body.
 Link redemption returns ciphertext without an envelope and is rate-limited by IP.
 The owner can revoke a link before its seven-day expiry.
+
+### Custom GPT share links
+
+Custom GPT links work like chat links, but they carry the encrypted GPT
+themselves instead of pointing to a chat. The browser encrypts the GPT export
+with a fresh AES-256-GCM key and uploads only `{ ciphertext, iv, expiresInDays }`.
+The link keeps the token and the key in its fragment
+(`#gptShare=<token>&gptKey=<key>`), so the server never sees the key.
+
+- Any signed-in user can create a link; a passkey or vault account is not
+  needed. `expiresInDays` must be `1`, `7` or `30`, the IV exactly 12 bytes and
+  the ciphertext at most 48 KiB (64 KiB as base64url).
+- The server stores only the SHA-256 hash of the 256-bit token, together with
+  the ciphertext, IV, creator and expiry, in `zk_gpt_shares`. A TTL index
+  removes expired entries; until then, the router treats them as missing.
+- Redeeming requires sign-in and returns `{ ciphertext, iv, expiresAt }`. A link
+  can be redeemed any number of times until it expires or is revoked. Unknown,
+  revoked and expired tokens get the same `404`.
+- Only the creator can revoke a link (`403` for anyone else); revoking deletes
+  the entry, also for an expired link.
+- Per user, creating is limited to 30 links per hour and redeeming to 120
+  requests per hour. The counters are kept per proxy instance.
+
+The client side is described in `docs/custom-gpt-share-links.md` of
+`fhswf/openai-ui`.
 
 Register a passkey with a user-provided `credentialName` (up to 80 printable
 characters). For a second or later passkey, send the same account

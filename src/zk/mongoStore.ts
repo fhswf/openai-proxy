@@ -19,6 +19,7 @@ import type {
     UserIdentityClaims,
     ZkAttachmentDownload,
     ZkStore,
+    GptShareRecord,
 } from './types.ts';
 
 interface UserKeysDoc {
@@ -86,6 +87,15 @@ interface ChatShareLinkDoc {
     _id: string;
     chat_id: string;
     owner_id: string;
+    created_at: Date;
+    expires_at: Date;
+}
+
+interface GptShareDoc {
+    _id: string;
+    owner_id: string;
+    ciphertext: string;
+    iv: string;
     created_at: Date;
     expires_at: Date;
 }
@@ -190,6 +200,10 @@ export class MongoZkStore implements ZkStore {
         return this.getDb().collection<ChatShareLinkDoc>('zk_chat_share_links');
     }
 
+    private gptShares(): Collection<GptShareDoc> {
+        return this.getDb().collection<GptShareDoc>('zk_gpt_shares');
+    }
+
     private groupCatalogs(): Collection<GroupCatalogDoc> {
         return this.getDb().collection<GroupCatalogDoc>('zk_group_catalogs');
     }
@@ -240,6 +254,7 @@ export class MongoZkStore implements ZkStore {
             }
         }
         await this.chatShareLinks().createIndex({ expires_at: 1 }, { expireAfterSeconds: 0 });
+        await this.gptShares().createIndex({ expires_at: 1 }, { expireAfterSeconds: 0 });
         await this.getDb().collection('zk_attachments.files').createIndex({
             'metadata.chatId': 1,
             'metadata.attachmentId': 1,
@@ -570,6 +585,34 @@ export class MongoZkStore implements ZkStore {
 
     async deleteChatShareLinksForChat(chatId: string): Promise<void> {
         await this.chatShareLinks().deleteMany({ chat_id: chatId });
+    }
+
+    async saveGptShare(record: GptShareRecord): Promise<void> {
+        await this.gptShares().insertOne({
+            _id: record.tokenHash,
+            owner_id: record.ownerId,
+            ciphertext: record.ciphertext,
+            iv: record.iv,
+            created_at: record.createdAt,
+            expires_at: record.expiresAt,
+        });
+    }
+
+    async getGptShare(tokenHash: string): Promise<GptShareRecord | null> {
+        const doc = await this.gptShares().findOne({_id: tokenHash });
+        if(!doc) return null;
+        return {
+            tokenHash: doc._id,
+            ownerId: doc.owner_id,
+            iv: doc.iv,
+            ciphertext: doc.ciphertext,
+            createdAt: doc.created_at,
+            expiresAt: doc.expires_at,
+        }
+    }
+
+    async deleteGptShare(tokenHash: string): Promise<void> {
+        await this.gptShares().deleteOne({ _id: tokenHash})
     }
 
     async putAttachment(chatId: string, attachmentId: string, source: Readable): Promise<void> {
