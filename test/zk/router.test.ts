@@ -426,3 +426,88 @@ describe('zk router', () => {
         assert.ok(credential.publicKey);
     });
 });
+
+describe('gpt share links', () => {
+    const gptShareBody = (overrides = {}) => ({
+        ciphertext: fakeCiphertext(256),
+        iv: fakeCiphertext(12),
+        expiresInDays: 7,
+        ...overrides,
+    });
+
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    it('creates a link for a signed-in user without a vault', async () => {
+        const before = Date.now();
+        const response = await call('POST', '/api/zk/gpt-shares', {
+            user: 'gpt-sharer',
+            body: gptShareBody(),
+        });
+        const after = Date.now();
+
+        assert.equal(response.status, 201);
+        assert.equal(Buffer.from(response.body.token, 'base64url').length, 32);
+
+        const expiresAt = Date.parse(response.body.expiresAt);
+        assert.ok(expiresAt >= before + 7 * DAY_MS, 'expiresAt is too early');
+        assert.ok(expiresAt <= after + 7 * DAY_MS, 'expiresAt is too late');
+    });
+
+    it('accepts every offered expiry', async () => {
+        for (const expiresInDays of [1, 7, 30]) {
+            const response = await call('POST', '/api/zk/gpt-shares', {
+                user: 'gpt-sharer',
+                body: gptShareBody({ expiresInDays }),
+            });
+            assert.equal(response.status, 201, `expiresInDays ${expiresInDays}`);
+        }
+    });
+
+    it('rejects an expiry that is not offered', async () => {
+        // undefined is dropped by JSON.stringify, so the field is missing.
+        for (const expiresInDays of [2, '7', undefined]) {
+            const response = await call('POST', '/api/zk/gpt-shares', {
+                user: 'gpt-sharer',
+                body: gptShareBody({ expiresInDays }),
+            });
+            assert.equal(response.status, 400, `expiresInDays ${expiresInDays}`);
+            assert.equal(response.body.error.code, 'invalid_payload');
+        }
+    });
+
+    it('rejects a missing ciphertext and an IV that is not 12 bytes', async () => {
+        const invalidBodies = {
+            'missing ciphertext': gptShareBody({ ciphertext: undefined }),
+            '11-byte IV': gptShareBody({ iv: fakeCiphertext(11) }),
+            '13-byte IV': gptShareBody({ iv: fakeCiphertext(13) }),
+            'IV not base64url': gptShareBody({ iv: 'not base64!' }),
+        };
+
+        for (const [label, body] of Object.entries(invalidBodies)) {
+            const response = await call('POST', '/api/zk/gpt-shares', { user: 'gpt-sharer', body });
+            assert.equal(response.status, 400, label);
+            assert.equal(response.body.error.code, 'invalid_payload', label);
+        }
+    });
+
+    it('accepts 48 KiB of ciphertext and rejects one byte more', async () => {
+        const atLimit = await call('POST', '/api/zk/gpt-shares', {
+            user: 'gpt-sharer',
+            body: gptShareBody({ ciphertext: fakeCiphertext(48 * 1024) }),
+        });
+        assert.equal(atLimit.status, 201);
+
+        const overLimit = await call('POST', '/api/zk/gpt-shares', {
+            user: 'gpt-sharer',
+            body: gptShareBody({ ciphertext: fakeCiphertext(48 * 1024 + 1) }),
+        });
+        assert.equal(overLimit.status, 413);
+        assert.equal(overLimit.body.error.code, 'payload_too_large');
+    });
+
+    it('requires a signed-in user', async () => {
+        const response = await call('POST', '/api/zk/gpt-shares', { body: gptShareBody() });
+        assert.equal(response.status, 401);
+        assert.equal(response.body.error.code, 'unauthenticated');
+    });
+});

@@ -30,6 +30,12 @@ const MAX_CREDENTIAL_NAME_LENGTH = 80;
 const MAX_ID_LENGTH = 128;
 const MAX_GROUP_MEMBERS = 100;
 const CHAT_SHARE_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+// 64 KiB of base64url text (without padding) decode to exactly 48 KiB.
+const MAX_GPT_SHARE_CIPHERTEXT_BYTES = 48 * 1024;
+// AES-GCM always appends a 16-byte tag, so real ciphertext is longer.
+const MIN_GPT_SHARE_CIPHERTEXT_BYTES = 17;
+const GPT_SHARE_EXPIRY_DAYS = new Set([1, 7, 30]);
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Error type carrying the HTTP status and machine-readable code from the
@@ -1097,6 +1103,34 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
             .set('Cache-Control', 'no-store')
             .set('Content-Length', String(attachment.size));
         await pipeline(attachment.stream, res);
+    }));
+
+    // A custom GPT share link stores the ciphertext itself, because a GPT is
+    // small and belongs to no chat. Like chat links, only the token hash is
+    // stored and the key stays in the URL fragment. No vault is needed.
+    router.post('/gpt-shares', writeLimiter, route(async (req, res) => {
+        const userId = getUserId(req);
+        const body = req.body ?? {};
+        const ciphertext = requireBase64(body.ciphertext, 'ciphertext', {
+            min: MIN_GPT_SHARE_CIPHERTEXT_BYTES,
+            max: MAX_GPT_SHARE_CIPHERTEXT_BYTES,
+        });
+        // A wrong IV length is malformed input, not an oversized one: 400, not 413.
+        const iv = requireBase64(body.iv, 'iv');
+        if (byteLength(iv) !== 12) {
+            throw new ZkError(400, 'invalid_payload', 'iv must be 12 bytes');
+        }
+        const expiresInDays = body.expiresInDays;
+        if (typeof expiresInDays !== 'number' || !GPT_SHARE_EXPIRY_DAYS.has(expiresInDays)) {
+            throw new ZkError(400, 'invalid_payload', 'expiresInDays must be 1, 7 or 30');
+        }
+
+        const token = toBase64Url(randomBytes(32));
+        const tokenHash = sha256(Buffer.from(token, 'base64url')).toString('hex');
+        const createdAt = now();
+        const expiresAt = new Date(createdAt.getTime() + expiresInDays * DAY_MS);
+        await store.saveGptShare({ tokenHash, ownerId: userId, ciphertext, iv, createdAt, expiresAt });
+        res.status(201).json({ token, expiresAt: expiresAt.toISOString() });
     }));
 
     router.get('/chats', route(async (req, res) => {
