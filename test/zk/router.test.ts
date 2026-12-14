@@ -4,6 +4,7 @@ import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import express from 'express';
 import { createZkRouter } from '../../src/zk/router.ts';
+import type { ZkRouterOptions } from '../../src/zk/router.ts';
 import { MemoryZkStore } from '../../src/zk/memoryStore.ts';
 import { sha256 } from '../../src/zk/base64.ts';
 import { createAssertion, createCredential, fakeCiphertext } from './helpers.ts';
@@ -25,7 +26,14 @@ interface TestServer {
 // such as an expired share link.
 const store = new MemoryZkStore();
 
-function startServer(asUser: (req: express.Request) => string | null): Promise<TestServer> {
+// High enough that no test hits a limit by accident; the rate-limit tests
+// start their own server with small limits.
+const RELAXED_RATE_LIMIT = { windowMs: 60_000, max: 10_000 };
+
+function startServer(
+    asUser: (req: express.Request) => string | null,
+    routerOptions: Partial<ZkRouterOptions> = {},
+): Promise<TestServer> {
     const app = express();
     app.use(express.json({ limit: '10mb' }));
     app.use((req, _res, next) => {
@@ -38,7 +46,10 @@ function startServer(asUser: (req: express.Request) => string | null): Promise<T
     app.use('/api/zk', createZkRouter({
         store,
         webauthn: { rpId: RP_ID, origins: [ORIGIN, SECOND_ORIGIN] },
-        writeRateLimit: { windowMs: 60_000, max: 10_000 },
+        writeRateLimit: RELAXED_RATE_LIMIT,
+        gptShareCreateRateLimit: RELAXED_RATE_LIMIT,
+        gptShareRedeemRateLimit: RELAXED_RATE_LIMIT,
+        ...routerOptions,
     }));
     app.use((err, _req, res, _next) => {
         res.status(500).json({ error: { code: 'internal', message: String(err) } });
@@ -71,7 +82,7 @@ after(async () => {
 async function call(
     method: string,
     path: string,
-    options: { user?: string; body?: unknown } = {},
+    options: { user?: string; body?: unknown; server?: TestServer } = {},
 ): Promise<{ status: number; body: any }> {
     const headers: Record<string, string> = {};
     if (options.user) {
@@ -81,7 +92,7 @@ async function call(
         headers['content-type'] = 'application/json';
     }
 
-    const response = await fetch(`${server.url}${path}`, {
+    const response = await fetch(`${(options.server ?? server).url}${path}`, {
         method,
         headers,
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -665,6 +676,56 @@ describe('gpt share links', () => {
             const response = await redeemGptShare(undefined, token);
             assert.equal(response.status, 401);
             assert.equal(response.body.error.code, 'unauthenticated');
+        });
+    });
+
+    describe('rate limits', () => {
+        // A server of its own, so the small limits do not affect other tests.
+        let limited: TestServer;
+
+        before(async () => {
+            const smallLimit = { windowMs: 60_000, max: 2 };
+            limited = await startServer(
+                (req) => (req.headers['x-test-user'] as string) || null,
+                { gptShareCreateRateLimit: smallLimit, gptShareRedeemRateLimit: smallLimit },
+            );
+        });
+
+        after(async () => {
+            await limited.close();
+        });
+
+        const createOn = (user: string) =>
+            call('POST', '/api/zk/gpt-shares', { user, body: gptShareBody(), server: limited });
+
+        const redeemOn = (user: string, token: string) =>
+            call('POST', '/api/zk/public-shares/redeem-gpt', { user, body: { token }, server: limited });
+
+        it('limits creating links per user', async () => {
+            assert.equal((await createOn('limit-creator')).status, 201);
+            assert.equal((await createOn('limit-creator')).status, 201);
+
+            const third = await createOn('limit-creator');
+            assert.equal(third.status, 429);
+            assert.equal(third.body.error.code, 'rate_limited');
+
+            // Another user has a budget of their own.
+            assert.equal((await createOn('limit-other-creator')).status, 201);
+        });
+
+        it('limits redeeming links per user', async () => {
+            const created = await createOn('limit-owner');
+            assert.equal(created.status, 201);
+            const token = created.body.token;
+
+            assert.equal((await redeemOn('limit-redeemer', token)).status, 200);
+            assert.equal((await redeemOn('limit-redeemer', token)).status, 200);
+
+            const third = await redeemOn('limit-redeemer', token);
+            assert.equal(third.status, 429);
+            assert.equal(third.body.error.code, 'rate_limited');
+
+            assert.equal((await redeemOn('limit-other-redeemer', token)).status, 200);
         });
     });
 });

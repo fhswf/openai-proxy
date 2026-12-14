@@ -35,7 +35,8 @@ const MAX_GPT_SHARE_CIPHERTEXT_BYTES = 48 * 1024;
 // AES-GCM always appends a 16-byte tag, so real ciphertext is longer.
 const MIN_GPT_SHARE_CIPHERTEXT_BYTES = 17;
 const GPT_SHARE_EXPIRY_DAYS = new Set([1, 7, 30]);
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 
 /**
  * Error type carrying the HTTP status and machine-readable code from the
@@ -206,6 +207,10 @@ export interface ZkRouterOptions {
     identityIssuer?: string;
     /** Rate limit for write endpoints, per authenticated user. */
     writeRateLimit?: { windowMs: number; max: number };
+    /** Rate limit for creating custom GPT share links, per user. Default: 30 per hour. */
+    gptShareCreateRateLimit?: { windowMs: number; max: number };
+    /** Rate limit for redeeming custom GPT share links, per user. Default: 120 per hour. */
+    gptShareRedeemRateLimit?: { windowMs: number; max: number };
     groupChatEventBus?: GroupChatEventBus;
 }
 
@@ -247,6 +252,24 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
     const shareRedeemLimiter = rateLimit({
         windowMs: 60 * 1000,
         max: 60,
+        standardHeaders: 'draft-8',
+        handler: (_req, res) => sendError(res, 429, 'rate_limited', 'Too many requests'),
+    });
+
+    // Creating is capped to protect storage; redeeming per user (not per IP,
+    // which many users share behind a campus NAT) to slow down token guessing.
+    const gptShareCreateLimiter = rateLimit({
+        windowMs: options.gptShareCreateRateLimit?.windowMs ?? HOUR_MS,
+        max: options.gptShareCreateRateLimit?.max ?? 30,
+        keyGenerator: (req) => req['user']?.sub || req.ip,
+        standardHeaders: 'draft-8',
+        handler: (_req, res) => sendError(res, 429, 'rate_limited', 'Too many requests'),
+    });
+
+    const gptShareRedeemLimiter = rateLimit({
+        windowMs: options.gptShareRedeemRateLimit?.windowMs ?? HOUR_MS,
+        max: options.gptShareRedeemRateLimit?.max ?? 120,
+        keyGenerator: (req) => req['user']?.sub || req.ip,
         standardHeaders: 'draft-8',
         handler: (_req, res) => sendError(res, 429, 'rate_limited', 'Too many requests'),
     });
@@ -1112,7 +1135,7 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
     // A custom GPT share link stores the ciphertext itself, because a GPT is
     // small and belongs to no chat. Like chat links, only the token hash is
     // stored and the key stays in the URL fragment. No vault is needed.
-    router.post('/gpt-shares', writeLimiter, route(async (req, res) => {
+    router.post('/gpt-shares', gptShareCreateLimiter, route(async (req, res) => {
         const userId = getUserId(req);
         const body = req.body ?? {};
         const ciphertext = requireBase64(body.ciphertext, 'ciphertext', {
@@ -1152,7 +1175,7 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
     }));
 
     // Unknown, revoked and expired links get the same 404, so callers cannot tell them apart.
-    router.post('/public-shares/redeem-gpt', shareRedeemLimiter, route(async (req, res) => {
+    router.post('/public-shares/redeem-gpt', gptShareRedeemLimiter, route(async (req, res) => {
         getUserId(req); // GPT links require sign-in, unlike public chat links
         const tokenHash = requireShareTokenHash((req.body ?? {}).token);
         const share = await store.getGptShare(tokenHash);
