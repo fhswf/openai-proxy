@@ -306,7 +306,11 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
     };
 
     const requireShareTokenHash = (value: unknown): string => {
-        const token = requireBase64(value, 'token', { min: 32, max: 32 });
+        // A token of the wrong length is malformed, not oversized: 400, not 413.
+        const token = requireBase64(value, 'token');
+        if (byteLength(token) !== 32) {
+            throw new ZkError(400, 'invalid_payload', 'token must be 32 bytes');
+        }
         return sha256(Buffer.from(token, 'base64url')).toString('hex');
     };
 
