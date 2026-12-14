@@ -16,6 +16,7 @@ import type {
     UserKeysRecord,
     UserIdentityClaims,
     ZkStore,
+    GptShareRecord,
 } from './types.ts';
 
 const clone = <T>(value: T): T => structuredClone(value);
@@ -33,6 +34,7 @@ export class MemoryZkStore implements ZkStore {
     private envelopes = new Map<string, ChatEnvelopeRecord>();
     private attachments = new Map<string, Buffer>();
     private chatShareLinks = new Map<string, ChatShareLinkRecord>();
+    private gptShares = new Map<string, GptShareRecord>();
     private groupCatalogs = new Map<string, GroupCatalogRecord>();
     private userSettings = new Map<string, UserSettingsRecord>();
     private groupChats = new Map<string, GroupChatRecord>();
@@ -299,6 +301,19 @@ export class MemoryZkStore implements ZkStore {
         for (const [tokenHash, record] of this.chatShareLinks) {
             if (record.chatId === chatId) this.chatShareLinks.delete(tokenHash);
         }
+    }
+
+    async saveGptShare(record: GptShareRecord): Promise<void> {
+        this.gptShares.set(record.tokenHash, clone(record));
+    }
+
+    async getGptShare(tokenHash: string): Promise<GptShareRecord | null> {
+        const record = this.gptShares.get(tokenHash);
+        return record ? clone(record) : null;
+    }
+
+    async deleteGptShare(tokenHash: string): Promise<void> {
+        this.gptShares.delete(tokenHash);
     }
 
     private attachmentKey(chatId: string, attachmentId: string) {
