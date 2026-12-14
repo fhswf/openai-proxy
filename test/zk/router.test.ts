@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import express from 'express';
 import { createZkRouter } from '../../src/zk/router.ts';
 import { MemoryZkStore } from '../../src/zk/memoryStore.ts';
+import { sha256 } from '../../src/zk/base64.ts';
 import { createAssertion, createCredential, fakeCiphertext } from './helpers.ts';
 
 const RP_ID = 'vault.example.org';
@@ -19,6 +21,10 @@ interface TestServer {
     close: () => Promise<void>;
 }
 
+// Shared with the server so tests can set up states the API cannot create,
+// such as an expired share link.
+const store = new MemoryZkStore();
+
 function startServer(asUser: (req: express.Request) => string | null): Promise<TestServer> {
     const app = express();
     app.use(express.json({ limit: '10mb' }));
@@ -30,7 +36,7 @@ function startServer(asUser: (req: express.Request) => string | null): Promise<T
         next();
     });
     app.use('/api/zk', createZkRouter({
-        store: new MemoryZkStore(),
+        store,
         webauthn: { rpId: RP_ID, origins: [ORIGIN, SECOND_ORIGIN] },
         writeRateLimit: { windowMs: 60_000, max: 10_000 },
     }));
@@ -446,6 +452,25 @@ describe('gpt share links', () => {
     const revokeGptShare = (user: string | undefined, token: unknown) =>
         call('POST', '/api/zk/gpt-shares/revoke', { user, body: { token } });
 
+    const redeemGptShare = (user: string | undefined, token: unknown) =>
+        call('POST', '/api/zk/public-shares/redeem-gpt', { user, body: { token } });
+
+    /** Writes a link that expired a second ago straight into the store. */
+    const saveExpiredGptShare = async (ownerId: string) => {
+        // A random token, so no other test can use the same one by accident.
+        const token = randomBytes(32).toString('base64url');
+        const createdAt = new Date(Date.now() - 2 * DAY_MS);
+        await store.saveGptShare({
+            tokenHash: sha256(Buffer.from(token, 'base64url')).toString('hex'),
+            ownerId,
+            ciphertext: fakeCiphertext(256),
+            iv: fakeCiphertext(12),
+            createdAt,
+            expiresAt: new Date(Date.now() - 1000),
+        });
+        return token;
+    };
+
     it('creates a link for a signed-in user without a vault', async () => {
         const before = Date.now();
         const response = await call('POST', '/api/zk/gpt-shares', {
@@ -568,6 +593,76 @@ describe('gpt share links', () => {
         it('requires a signed-in user', async () => {
             const token = await createGptShare('gpt-owner');
             const response = await revokeGptShare(undefined, token);
+            assert.equal(response.status, 401);
+            assert.equal(response.body.error.code, 'unauthenticated');
+        });
+
+        it('lets the owner revoke an expired link', async () => {
+            const token = await saveExpiredGptShare('gpt-owner');
+            const response = await revokeGptShare('gpt-owner', token);
+            assert.equal(response.status, 204);
+        });
+    });
+
+    describe('redeem', () => {
+        it('returns the uploaded ciphertext to another signed-in user', async () => {
+            const body = gptShareBody({
+                ciphertext: randomBytes(300).toString('base64url'),
+                iv: randomBytes(12).toString('base64url'),
+            });
+            const created = await call('POST', '/api/zk/gpt-shares', { user: 'gpt-owner', body });
+            assert.equal(created.status, 201);
+
+            const redeemed = await redeemGptShare('gpt-recipient', created.body.token);
+            assert.equal(redeemed.status, 200);
+            assert.deepEqual(redeemed.body, {
+                ciphertext: body.ciphertext,
+                iv: body.iv,
+                expiresAt: created.body.expiresAt,
+            });
+        });
+
+        it('can be redeemed more than once', async () => {
+            const token = await createGptShare('gpt-owner');
+            for (const user of ['gpt-recipient', 'gpt-recipient', 'gpt-second-recipient']) {
+                const response = await redeemGptShare(user, token);
+                assert.equal(response.status, 200, user);
+            }
+        });
+
+        it('returns 404 for revoked, expired and unknown links alike', async () => {
+            const revokedToken = await createGptShare('gpt-owner');
+            assert.equal((await revokeGptShare('gpt-owner', revokedToken)).status, 204);
+
+            const tokens = {
+                revoked: revokedToken,
+                expired: await saveExpiredGptShare('gpt-owner'),
+                unknown: randomBytes(32).toString('base64url'),
+            };
+
+            // Same status, code and message, so a caller cannot tell the cases apart.
+            const responses = [];
+            for (const [label, token] of Object.entries(tokens)) {
+                const response = await redeemGptShare('gpt-recipient', token);
+                assert.equal(response.status, 404, label);
+                responses.push(response.body);
+            }
+            assert.deepEqual(responses[1], responses[0]);
+            assert.deepEqual(responses[2], responses[0]);
+            assert.equal(responses[0].error.code, 'not_found');
+        });
+
+        it('rejects a malformed token', async () => {
+            for (const token of ['not a token!', fakeCiphertext(16), undefined]) {
+                const response = await redeemGptShare('gpt-recipient', token);
+                assert.equal(response.status, 400, String(token));
+                assert.equal(response.body.error.code, 'invalid_payload');
+            }
+        });
+
+        it('requires a signed-in user', async () => {
+            const token = await createGptShare('gpt-owner');
+            const response = await redeemGptShare(undefined, token);
             assert.equal(response.status, 401);
             assert.equal(response.body.error.code, 'unauthenticated');
         });

@@ -1151,6 +1151,21 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
         res.status(204).end();
     }));
 
+    // Unknown, revoked and expired links get the same 404, so callers cannot tell them apart.
+    router.post('/public-shares/redeem-gpt', shareRedeemLimiter, route(async (req, res) => {
+        getUserId(req); // GPT links require sign-in, unlike public chat links
+        const tokenHash = requireShareTokenHash((req.body ?? {}).token);
+        const share = await store.getGptShare(tokenHash);
+        if (!share || share.expiresAt.getTime() <= Date.now()) {
+            throw new ZkError(404, 'not_found', 'GPT share link not found or expired');
+        }
+        res.set('Cache-Control', 'no-store').json({
+            ciphertext: share.ciphertext,
+            iv: share.iv,
+            expiresAt: share.expiresAt.toISOString(),
+        });
+    }));
+
     router.get('/chats', route(async (req, res) => {
         const userId = getUserId(req);
         const chats = await store.listChatsForRecipient(userId);
