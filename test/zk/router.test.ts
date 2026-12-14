@@ -437,6 +437,15 @@ describe('gpt share links', () => {
 
     const DAY_MS = 24 * 60 * 60 * 1000;
 
+    const createGptShare = async (user: string) => {
+        const response = await call('POST', '/api/zk/gpt-shares', { user, body: gptShareBody() });
+        assert.equal(response.status, 201);
+        return response.body.token as string;
+    };
+
+    const revokeGptShare = (user: string | undefined, token: unknown) =>
+        call('POST', '/api/zk/gpt-shares/revoke', { user, body: { token } });
+
     it('creates a link for a signed-in user without a vault', async () => {
         const before = Date.now();
         const response = await call('POST', '/api/zk/gpt-shares', {
@@ -509,5 +518,58 @@ describe('gpt share links', () => {
         const response = await call('POST', '/api/zk/gpt-shares', { body: gptShareBody() });
         assert.equal(response.status, 401);
         assert.equal(response.body.error.code, 'unauthenticated');
+    });
+
+    describe('revoke', () => {
+        it('lets the owner revoke a link exactly once', async () => {
+            const token = await createGptShare('gpt-owner');
+
+            const revoked = await revokeGptShare('gpt-owner', token);
+            assert.equal(revoked.status, 204);
+
+            // The entry is gone, so a second revoke finds nothing.
+            const again = await revokeGptShare('gpt-owner', token);
+            assert.equal(again.status, 404);
+            assert.equal(again.body.error.code, 'not_found');
+        });
+
+        it('forbids other users and leaves the link intact', async () => {
+            const token = await createGptShare('gpt-owner');
+
+            const stranger = await revokeGptShare('gpt-stranger', token);
+            assert.equal(stranger.status, 403);
+            assert.equal(stranger.body.error.code, 'forbidden');
+
+            const owner = await revokeGptShare('gpt-owner', token);
+            assert.equal(owner.status, 204);
+        });
+
+        it('returns 404 for a well-formed but unknown token', async () => {
+            const response = await revokeGptShare('gpt-owner', fakeCiphertext(32));
+            assert.equal(response.status, 404);
+            assert.equal(response.body.error.code, 'not_found');
+        });
+
+        it('rejects a malformed token', async () => {
+            const malformedTokens = {
+                'not base64url': 'not a token!',
+                '16 bytes': fakeCiphertext(16),
+                '33 bytes': fakeCiphertext(33),
+                missing: undefined,
+            };
+
+            for (const [label, token] of Object.entries(malformedTokens)) {
+                const response = await revokeGptShare('gpt-owner', token);
+                assert.equal(response.status, 400, label);
+                assert.equal(response.body.error.code, 'invalid_payload', label);
+            }
+        });
+
+        it('requires a signed-in user', async () => {
+            const token = await createGptShare('gpt-owner');
+            const response = await revokeGptShare(undefined, token);
+            assert.equal(response.status, 401);
+            assert.equal(response.body.error.code, 'unauthenticated');
+        });
     });
 });

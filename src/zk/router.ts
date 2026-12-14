@@ -1137,6 +1137,20 @@ export function createZkRouter(options: ZkRouterOptions): express.Router {
         res.status(201).json({ token, expiresAt: expiresAt.toISOString() });
     }));
 
+    // Revoking deletes the entry. It also works for an expired link that the
+    // TTL index has not removed yet, which is just an early cleanup.
+    router.post('/gpt-shares/revoke', writeLimiter, route(async (req, res) => {
+        const userId = getUserId(req);
+        const tokenHash = requireShareTokenHash((req.body ?? {}).token);
+        const share = await store.getGptShare(tokenHash);
+        if (!share) throw new ZkError(404, 'not_found', 'GPT share link not found');
+        if (share.ownerId !== userId) {
+            throw new ZkError(403, 'forbidden', 'Only the creator can revoke a GPT share link');
+        }
+        await store.deleteGptShare(tokenHash);
+        res.status(204).end();
+    }));
+
     router.get('/chats', route(async (req, res) => {
         const userId = getUserId(req);
         const chats = await store.listChatsForRecipient(userId);
